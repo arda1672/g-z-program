@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Göz Takibi</title>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; overflow:hidden; background:#18283b; color:#eaf1f7; font:15px/1.5 "Atkinson Hyperlegible",system-ui,sans-serif; }
+  .panel { position:fixed; top:20px; right:20px; width:270px; background:#22364e; border-radius:14px; padding:18px; }
+  h1 { margin:0 0 6px; font-size:20px; }
+  label { display:block; margin:14px 0 0; }
+  input[type=range] { width:100%; accent-color:#ffc857; }
+  button { width:100%; margin-top:12px; padding:10px; border:0; border-radius:8px; font:700 15px inherit; font-family:inherit; cursor:pointer; background:#ffc857; color:#18283b; }
+  button.alt { background:#34506f; color:#eaf1f7; }
+  button:disabled { opacity:.45; cursor:wait; }
+  :focus-visible { outline:3px solid #fff; outline-offset:2px; }
+  #status { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:#22364e; padding:10px 18px; border-radius:99px; white-space:nowrap; z-index:5; }
+  #view { position:fixed; left:20px; bottom:20px; width:220px; border-radius:12px; transform:scaleX(-1); }
+  #gaze, #dot { position:fixed; border-radius:50%; pointer-events:none; display:none; z-index:10; }
+  #gaze { left:0; top:0; width:56px; height:56px; margin:-28px; border:3px solid #ffc857; background:#ffc85730; }
+  #dot { width:34px; height:34px; margin:-17px; background:radial-gradient(circle,#18283b 0 4px,#ff7a6b 5px); transition:transform .3s; }
+  #dot.collect { transform:scale(.6); }
+  body.busy .panel, body.busy #view { visibility:hidden; }
+  body.busy #status { bottom:35%; }
+  #text { position:fixed; top:20px; left:20px; width:calc(100% - 330px); height:110px; resize:none; border:0; border-radius:14px; padding:14px 20px; font:36px/1.3 inherit; font-family:inherit; background:#eaf1f7; color:#18283b; }
+  #open { position:fixed; top:170px; left:20px; width:calc(100% - 330px); height:35vh; margin:0; font-size:44px; }
+  #kb { position:fixed; inset:150px 12px 70px; display:none; grid-template-columns:repeat(3,1fr); grid-auto-rows:1fr; gap:22px; }
+  #kb button { margin:0; height:100%; font-size:40px; background:#2b4563; color:#eaf1f7; }
+  button.gz.hover { outline:7px solid #fff; outline-offset:-7px; }
+  body.kb #kb { display:grid; }
+  body.kb #text { width:calc(100% - 40px); }
+  body.kb .panel, body.kb #view, body.kb #open, body.busy #text, body.busy #open, body.busy #kb { visibility:hidden; }
+</style>
+</head>
+<body>
+<div class="panel">
+  <h1>Göz takibi</h1>
+  <div>Yüzün aydınlık olsun, kamerayı göz hizasına koy. Daha iyi isabet için istersen kalibrasyon yap.</div>
+  <button id="calib" disabled>Kalibrasyonu başlat (C)</button>
+  <label>Yumuşatma <input type="range" id="smooth" min="0" max="1" step="0.05" value="0.7"></label>
+  <label><input type="checkbox" id="auto" checked> Otomatik hassasiyet</label>
+  <label><input type="checkbox" id="hands"> El takibi (yavaşlatabilir)</label>
+  <button class="alt" id="center">Kaymayı düzelt (O)</button>
+  <button class="alt" id="reset">Kalibrasyonu sil (R)</button>
+</div>
+<textarea id="text" placeholder="Yazdıkların burada görünecek" aria-label="Metin"></textarea>
+<button id="open" class="gz">⌨ Klavye</button>
+<div id="kb"></div>
+<div id="status">Model yükleniyor…</div>
+<canvas id="view"></canvas>
+<div id="gaze"></div>
+<div id="dot"></div>
+<video id="video" playsinline muted style="display:none"></video>
+
+<script type="module">
+import { FaceLandmarker, HandLandmarker, FilesetResolver, DrawingUtils }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const $ = id => document.getElementById(id);
+const video = $("video"), view = $("view"), ctx = view.getContext("2d");
+const gazeEl = $("gaze"), dot = $("dot");
+const KEY = "gaze_v5";
+const FLOOR = [.01,.01,.05,.05,.02,.02,.02,.02,.02];
+const CAL = [[.5,.5],[.06,.08],[.5,.08],[.94,.08],[.94,.5],[.94,.92],[.5,.92],[.06,.92],[.06,.5],[.28,.3],[.72,.3],[.72,.7],[.28,.7]];
+const TEST = [[.3,.3],[.7,.3],[.7,.7],[.3,.7]];
+const SETTLE = 900, FRAMES = 70;
+
+let model = null, run = null;
+try { model = JSON.parse(localStorage.getItem(KEY)); } catch {}
+if (model?.auto) model = null;
+const status = t => $("status").textContent = t;
+if (model?.smooth) $("smooth").value = model.smooth;
+
+/* ---------- Özellikler ---------- */
+function features(lm, shapes) {
+  const W = video.videoWidth, H = video.videoHeight;
+  const p = i => ({ x: lm[i].x * W, y: lm[i].y * H });
+  const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const s = Object.fromEntries(shapes.map(c => [c.categoryName, c.score]));
+  if ((s.eyeBlinkLeft + s.eyeBlinkRight) / 2 > .65) return null; // göz kırpma
+
+  // İrisin konumu, gözün kendi eksenlerine göre (baş eğikliğinden etkilenmez)
+  const eye = (a, b, iris, top, bottom) => {
+    const A = p(a), B = p(b), I = p(iris), w = dist(A, B);
+    const ux = (B.x - A.x) / w, uy = (B.y - A.y) / w;
+    const dx = I.x - (A.x + B.x) / 2, dy = I.y - (A.y + B.y) / 2;
+    return [(dx*ux + dy*uy) / w, (dy*ux - dx*uy) / w, dist(p(top), p(bottom)) / w];
+  };
+  const r = eye(33, 133, 468, 159, 145), l = eye(362, 263, 473, 386, 374);
+  const nose = p(1), L = p(234), R = p(454), T = p(10), B = p(152);
+  return [
+    (r[0] + l[0]) / 2, (r[1] + l[1]) / 2,
+    (s.eyeLookOutLeft - s.eyeLookInLeft + s.eyeLookInRight - s.eyeLookOutRight) / 2,
+    (s.eyeLookUpLeft + s.eyeLookUpRight - s.eyeLookDownLeft - s.eyeLookDownRight) / 2,
+    (r[2] + l[2]) / 2,
+    (nose.x - L.x) / (R.x - L.x) - .5,
+    (nose.y - T.y) / (B.y - T.y) - .5,
+    nose.x / W, nose.y / H
+  ];
+}
+
+/* ---------- Model: ridge regresyonu ---------- */
+function expand(f, mean, std) {
+  const z = f.map((v, i) => Math.max(-4, Math.min(4, (v - mean[i]) / std[i])));
+  return [1, ...z, z[0]*z[0]*.5, z[1]*z[1]*.5, z[0]*z[1]*.5];
+}
+function solve(X, y, lambda) {
+  const d = X[0].length;
+  const M = Array.from({ length: d }, (_, r) => {
+    const row = Array(d + 1).fill(0);
+    X.forEach((x, i) => { for (let c = 0; c < d; c++) row[c] += x[r]*x[c]; row[d] += x[r]*y[i]; });
+    if (r) row[r] += lambda;
+    return row;
+  });
+  for (let c = 0; c < d; c++) {
+    let p = c;
+    for (let r = c + 1; r < d; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < d; r++) {
+      if (r === c) continue;
+      const k = M[r][c] / M[c][c];
+      for (let j = c; j <= d; j++) M[r][j] -= k * M[c][j];
+    }
+  }
+  return M.map((row, i) => row[d] / row[i]);
+}
+function train(samples, k = .004) {
+  const n = samples.length;
+  const mean = FLOOR.map((_, i) => samples.reduce((a, s) => a + s.f[i], 0) / n);
+  const std = FLOOR.map((m, i) => Math.max(m, Math.sqrt(samples.reduce((a, s) => a + (s.f[i]-mean[i])**2, 0) / n)));
+  const X = samples.map(s => expand(s.f, mean, std));
+  return { mean, std,
+    wx: solve(X, samples.map(s => s.x), k*n),
+    wy: solve(X, samples.map(s => s.y), k*n) };
+}
+function predict(f) {
+  if (model.auto) { // kalibrasyonsuz mod: genel göz haritası
+    const d = f.map((v, i) => v - model.center[i]);
+    const x = .5 - 1.2*d[2] - 2.5*d[0] - d[5];
+    const y = .5 - 1.6*d[3] + 3*d[1] + d[6];
+    return [x, y].map((v, k) => Math.max(0, Math.min(1, v + (model.off?.[k] || 0))));
+  }
+  const phi = expand(f, model.mean, model.std);
+  return [model.wx, model.wy].map((w, k) => Math.max(0, Math.min(1, (model.off?.[k] || 0) + w.reduce((a, v, i) => a + v*phi[i], 0))));
+}
+
+/* Otomatik ayar: her noktayı sırayla dışarıda bırakıp en iyi genelleyen modeli seç */
+function autoTrain(samples) {
+  let bestK = .004, bestErr = Infinity;
+  for (const k of [.001, .004, .016, .064]) {
+    let err = 0;
+    for (const [x, y] of CAL) {
+      model = train(samples.filter(s => s.x !== x || s.y !== y), k);
+      for (const s of samples.filter(s => s.x === x && s.y === y)) {
+        const p = predict(s.f);
+        err += Math.hypot((p[0] - x) * innerWidth, (p[1] - y) * innerHeight);
+      }
+    }
+    if (err < bestErr) { bestErr = err; bestK = k; }
+  }
+  return train(samples, bestK);
+}
+
+/* ---------- One Euro filtresi: dururken sakin, hareket ederken hızlı ---------- */
+function oneEuro() {
+  let x = null, dx = 0, t0 = 0;
+  const alpha = (cut, dt) => 1 / (1 + 1 / (2 * Math.PI * cut * dt));
+  return (v, t) => {
+    if (x === null || t - t0 > 500) { x = v; dx = 0; t0 = t; return x; }
+    const dt = Math.max(.001, (t - t0) / 1000); t0 = t;
+    dx += alpha(1, dt) * ((v - x) / dt - dx);
+    const minCut = 2 - 1.85 * $("smooth").value;
+    x += alpha(minCut + 1.5 * Math.abs(dx), dt) * (v - x);
+    return x;
+  };
+}
+const fx = oneEuro(), fy = oneEuro();
+
+/* ---------- Kalibrasyon ve doğruluk testi ---------- */
+function start() {
+  if ($("calib").disabled) return;
+  closeKb();
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  run = { test: false, i: 0, samples: [], buf: [], errors: [], t: 0 };
+  document.body.classList.add("busy");
+  gazeEl.style.display = "none";
+  show();
+}
+function show() {
+  const [x, y] = run.center ? [.5,.5] : (run.test ? TEST : CAL)[run.i];
+  Object.assign(dot.style, { display: "block", left: x*100 + "%", top: y*100 + "%" });
+  dot.className = "";
+  run.buf = []; run.t = performance.now() + SETTLE;
+  status(run.center ? "Ortadaki noktaya bak" : run.test ? `Doğruluk testi ${run.i+1}/${TEST.length}: noktaya bak`
+                  : `Kalibrasyon ${run.i+1}/${CAL.length}: noktaya bak, başını çok hafif sağa sola, yukarı aşağı oynat`);
+}
+function stop(msg) {
+  run = null; dot.style.display = "none";
+  document.body.classList.remove("busy");
+  status(msg);
+}
+function collect(f, now) {
+  if (now < run.t) return;
+  dot.className = "collect";
+  run.buf.push(f);
+  if (run.buf.length < FRAMES) return;
+  const med = k => run.buf.map(b => predict(b)[k]).sort((a, b) => a - b)[FRAMES >> 1];
+  if (run.center) {
+    const off = model.off || [0,0];
+    model.off = [off[0] + .5 - med(0), off[1] + .5 - med(1)];
+    try { localStorage.setItem(KEY, JSON.stringify(model)); } catch {}
+    return stop("Kayma düzeltildi");
+  }
+  const list = run.test ? TEST : CAL;
+  const [x, y] = list[run.i];
+  if (run.test) {
+    const mx = med(0), my = med(1);
+    run.jitter = (run.jitter || 0) + run.buf.reduce((a, b) => { const p = predict(b); return a + Math.hypot(p[0] - mx, p[1] - my); }, 0) / FRAMES / TEST.length;
+    run.errors.push(Math.hypot((med(0) - x) * innerWidth, (med(1) - y) * innerHeight));
+  } else {
+    // En sapkın %10 kareyi at
+    const mid = [0,1,2,3].map(k => run.buf.map(b => b[k]).sort((a, b) => a - b)[FRAMES >> 1]);
+    const d = b => mid.reduce((a, m, k) => a + ((b[k] - m) / FLOOR[k]) ** 2, 0);
+    [...run.buf].sort((a, b) => d(a) - d(b)).slice(0, FRAMES * .9).forEach(b => run.samples.push({ f: b, x, y }));
+  }
+  if (++run.i < list.length) return show();
+  if (!run.test) {
+    model = autoTrain(run.samples);
+    try { localStorage.setItem(KEY, JSON.stringify(model)); } catch {}
+    run.test = true; run.i = 0; return show();
+  }
+  // Titreme ne kadar çoksa yumuşatma o kadar yüksek
+  model.smooth = Math.max(.4, Math.min(.95, .4 + run.jitter * 12));
+  $("smooth").value = model.smooth;
+  try { localStorage.setItem(KEY, JSON.stringify(model)); } catch {}
+  const err = Math.round(run.errors.reduce((a, b) => a + b) / run.errors.length);
+  if (err > 250 && !run.retried) {
+    run = { test: false, i: 0, samples: [], buf: [], errors: [], t: 0, retried: true };
+    return show();
+  }
+  stop(`Hazır. Ortalama sapma: ${err} piksel${err > 200 ? " (tekrar kalibre etmeyi dene)" : ""}`);
+}
+function reset() {
+  model = null;
+  try { localStorage.removeItem(KEY); } catch {}
+  gazeEl.style.display = "none";
+  stop("Kalibrasyon silindi");
+}
+$("calib").onclick = start;
+$("reset").onclick = reset;
+addEventListener("keydown", e => {
+  if (e.target.id !== "text") {
+    if (e.code === "KeyC") start();
+    if (e.code === "KeyR") reset();
+  }
+  if (e.code === "Escape" && run) stop("Kalibrasyon iptal edildi");
+});
+
+/* ---------- Klavye ---------- */
+const GROUPS = ["ABCÇD", "EFGĞH", "IİJKL", "MNOÖP", "RSŞTU", "ÜVYZ."];
+const text = $("text"), kb = $("kb");
+let hover = null;
+const setHover = el => { hover?.classList.remove("hover"); hover = el; el?.classList.add("hover"); };
+function keys(list) {
+  setHover(null);
+  kb.replaceChildren(...list.map(([label, action]) => {
+    const b = document.createElement("button");
+    b.className = "gz"; b.textContent = label; b.onclick = action;
+    return b;
+  }));
+}
+function type(ch) { text.value += ch; text.scrollTop = text.scrollHeight; }
+function home() {
+  keys([...GROUPS.map(g => [[...g].join("  "), () => letters(g)]),
+    ["Boşluk", () => type(" ")],
+    ["⌫ Sil", () => text.value = text.value.slice(0, -1)],
+    ["Kapat", closeKb]]);
+}
+function letters(g) {
+  keys([...[...g].map(c => [c, () => { type(c.toLocaleLowerCase("tr")); home(); }]), ["↩ Geri", home]]);
+}
+function closeKb() { document.body.classList.remove("kb"); setHover(null); }
+$("open").onclick = () => { document.body.classList.add("kb"); home(); };
+$("center").onclick = () => {
+  if (!model || $("calib").disabled) return status("Önce ekranın ortasına bak");
+  closeKb();
+  run = { center: true, i: 0, buf: [] };
+  document.body.classList.add("busy"); gazeEl.style.display = "none"; show();
+};
+addEventListener("keydown", e => { if (e.code === "KeyO" && e.target !== text && !run) $("center").click(); });
+
+/* En yakın butona yapış (küçük titremeler hedefi değiştirmez) */
+function aim(x, y) {
+  let best = null, bestD = 90;
+  for (const el of document.querySelectorAll(".gz")) {
+    if (!el.checkVisibility({ visibilityProperty: true })) continue;
+    const r = el.getBoundingClientRect();
+    let d = Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+    if (el === hover) d -= 30;
+    if (d < bestD) { best = el; bestD = d; }
+  }
+  if (best !== hover) setHover(best);
+}
+
+/* ---------- Çift göz kırpma ---------- */
+let closedAt = 0, firstBlink = 0, locked = null, raw = null, lockedRaw = null;
+
+/* Her tıklamada kaymayı biraz düzelt: tıklanan tuşun merkezi gerçek bakış kabul edilir */
+function learn(el, p) {
+  if (!model || !p) return;
+  const r = el.getBoundingClientRect();
+  const target = [(r.left + r.width / 2) / innerWidth, (r.top + r.height / 2) / innerHeight];
+  model.off = [0, 1].map(k => Math.max(-.15, Math.min(.15, (model.off?.[k] || 0) + .12 * (target[k] - p[k]))));
+  try { localStorage.setItem(KEY, JSON.stringify(model)); } catch {}
+}
+let base0 = .15; // kişinin açık göz seviyesi (aşağı bakınca yükselir)
+function blink(score, now) {
+  if (firstBlink && !closedAt && now - firstBlink > 800) firstBlink = 0;
+  if (!closedAt && score < base0 + .2) base0 += (score - base0) * .05;
+  if (!closedAt && score > Math.max(.4, base0 + .3)) {
+    closedAt = now;
+    if (now - firstBlink > 800) { firstBlink = 0; locked = hover; lockedRaw = raw; }
+  } else if (closedAt && now - closedAt > 1000) {
+    base0 = score; closedAt = 0; firstBlink = 0;
+  } else if (closedAt && score < base0 + .15) {
+    const len = now - closedAt; closedAt = 0;
+    if (len > 450) { firstBlink = 0; return; }
+    if (!firstBlink) { firstBlink = now; return; }
+    firstBlink = 0;
+    if (locked?.isConnected) { learn(locked, lockedRaw); locked.click(); status("Tıklandı: " + locked.textContent); }
+  }
+}
+const recent = [], win = [], first = [];
+/* Kalibrasyon yoksa ilk bakışları "ekranın ortası" kabul edip kendiliğinden başla */
+function autoStart(f) {
+  first.push(f); if (first.length < 45) return;
+  const center = f.map((_, i) => first.map(q => q[i]).sort((a, b) => a - b)[22]);
+  model = { auto: true, center, off: [0, 0] };
+  first.length = 0;
+  status("Otomatik mod hazır");
+}
+let noise = null;
+/* Bakış sabitken titremeyi ölç, yumuşatmayı buna göre sürekli ayarla */
+function autoTune(p) {
+  win.push(p); if (win.length > 20) win.shift();
+  if (!$("auto").checked || win.length < 20) return;
+  const c = [0, 1].map(k => win.reduce((a, q) => a + q[k], 0) / win.length);
+  const spread = win.reduce((a, q) => a + Math.hypot(q[0] - c[0], q[1] - c[1]), 0) / win.length;
+  if (spread > .05) return; // göz hareket ediyor, ölçme
+  noise = noise === null ? spread : noise + (spread - noise) * .03;
+  $("smooth").value = Math.max(.4, Math.min(.95, .4 + noise * 12));
+}
+
+/* ---------- Kamera ve ana döngü ---------- */
+try {
+  const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const base = "https://storage.googleapis.com/mediapipe-models/";
+  const face = await FaceLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: base + "face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: "GPU" },
+    runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true
+  });
+  let hand = null, loadingHand = false;
+  video.srcObject = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }
+  });
+  await video.play();
+  view.width = video.videoWidth; view.height = video.videoHeight;
+  const draw = new DrawingUtils(ctx);
+  $("calib").disabled = false;
+  status(model ? "Kayıtlı kalibrasyon yüklendi" : "Ekranın ortasına bak…");
+
+  let last = -1;
+  (function loop() {
+    requestAnimationFrame(loop);
+    if (video.currentTime === last) return;
+    last = video.currentTime;
+    const now = performance.now();
+    ctx.drawImage(video, 0, 0);
+    const res = face.detectForVideo(video, now);
+    const lm = res.faceLandmarks?.[0];
+    if (lm) {
+      ctx.fillStyle = "#ffc857";
+      for (const i of [468, 473]) {
+        ctx.beginPath(); ctx.arc(lm[i].x * view.width, lm[i].y * view.height, 6, 0, 7); ctx.fill();
+      }
+      const shapes = res.faceBlendshapes[0].categories;
+      const score = n => shapes.find(c => c.categoryName === n).score;
+      const closed = (score("eyeBlinkLeft") + score("eyeBlinkRight")) / 2;
+      const f = features(lm, shapes);
+      if (run) { if (f) collect(f, now); }
+      else {
+        blink(closed, now);
+        // Gözler kapanırken imleci dondur
+        if (f && !model && !closedAt) { status("Ekranın ortasına bak…"); autoStart(f); }
+        if (f && model && !closedAt && closed < base0 + .2) {
+          const p = predict(f);
+          autoTune(p);
+          recent.push(p); if (recent.length > 5) recent.shift();
+          const mid = k => recent.map(p => p[k]).sort((a, b) => a - b)[recent.length >> 1];
+          raw = [mid(0), mid(1)];
+          const x = fx(mid(0), now) * innerWidth, y = fy(mid(1), now) * innerHeight;
+          gazeEl.style.display = "block";
+          gazeEl.style.transform = `translate(${x}px, ${y}px)`;
+          if (!firstBlink) aim(x, y);
+        }
+      }
+    }
+    if ($("hands").checked) {
+      if (hand) {
+        for (const h of hand.detectForVideo(video, now).landmarks)
+          draw.drawConnectors(h, HandLandmarker.HAND_CONNECTIONS, { color: "#7fd4ff", lineWidth: 3 });
+      } else if (!loadingHand) {
+        loadingHand = true;
+        HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: base + "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate: "GPU" },
+          runningMode: "VIDEO", numHands: 2
+        }).then(h => hand = h);
+      }
+    }
+  })();
+} catch (e) {
+  status("Başlatılamadı: kamera iznini ve internet bağlantısını kontrol et");
+  console.error(e);
+}
+</script>
+</body>
+</html>
